@@ -13,13 +13,12 @@ type PoolMetrics struct {
 	// Note: for on-heap pools backed by sync.Pool, GC evictions are not observable
 	// by ArenaPool; for off-heap pools, TotalCapacityBytes is exact.
 	TotalCapacityBytes atomic.Uint64
-	_                  [56]byte // Protect against False Sharing
+	_                  [56]byte // Separate hot atomic counters across cache lines (base alignment is runtime-managed).
 	ActiveArenas       atomic.Int64
 	_                  [56]byte
 	GetCount           atomic.Uint64
 	_                  [56]byte
 	TotalUsedBytes     atomic.Uint64
-	_                  [56]byte
 }
 
 // PoolMetricsSnapshot is a plain copy of metrics values. / PoolMetricsSnapshot — снепшот значений метрик.

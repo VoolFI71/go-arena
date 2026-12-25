@@ -8,8 +8,6 @@ import (
 
 // Arena holds memory chunks and allocation cursor. / Arena хранит набор чанков памяти и курсор выделения.
 type Arena struct {
-	_ [64]byte // false-sharing guard / защита от false sharing
-
 	// --- hot path (touched on every allocation) ---
 	offset   int            // Cursor inside current chunk. / Курсор внутри текущего чанка.
 	curStart unsafe.Pointer // Pointer to current chunk start. / Указатель на начало текущего чанка.
@@ -25,8 +23,6 @@ type Arena struct {
 	poolCap   int      // Last capacity reported to ArenaPool metrics. / Последний учтённый пулом объём памяти.
 	offHeap   bool     // If true, chunks are allocated via OS syscalls (invisible to GC).
 	closed    bool     // True after Close() on off-heap arenas. / Флаг закрытия off-heap арены.
-
-	_ [64]byte // false-sharing guard / защита от false sharing
 }
 
 // NewArena creates an arena backed by the Go heap (default). / NewArena создает арену на куче Go.

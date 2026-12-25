@@ -214,6 +214,11 @@ func (a *Arena) allocBytes(size int) []byte {
 	return unsafe.Slice((*byte)(ptr), size)
 }
 
+func alignPadding(base unsafe.Pointer, offset int, align int) int {
+	addr := uintptr(base) + uintptr(offset)
+	return int((-addr) & uintptr(align-1))
+}
+
 func (a *Arena) allocRaw(size int, align int) unsafe.Pointer {
 	if size <= 0 {
 		return nil
@@ -222,8 +227,12 @@ func (a *Arena) allocRaw(size int, align int) unsafe.Pointer {
 		align = 1
 	}
 
-	// align from unsafe.Alignof is power-of-two, so bit trick is safe. / align from unsafe.Alignof is a power of two, so bit trick is safe.
-	padding := (-a.offset) & (align - 1)
+	// align from unsafe.Alignof is power-of-two, so bit trick is safe.
+	// Compute padding from the real address so even tiny chunks with
+	// sub-align base addresses yield properly aligned pointers.
+	// Вычисляем выравнивание по реальному адресу (curStart + offset), чтобы
+	// даже маленькие чанки с невыровненной базой давали корректный указатель.
+	padding := alignPadding(a.curStart, a.offset, align)
 	newOffset := a.offset + padding + size
 	if newOffset <= a.curEnd {
 		ptr := unsafe.Add(a.curStart, a.offset+padding)
@@ -236,23 +245,16 @@ func (a *Arena) allocRaw(size int, align int) unsafe.Pointer {
 
 //go:noinline
 func (a *Arena) growAndAlloc(size int, align int) unsafe.Pointer {
-	a.ensure(size + align)
-	return a.allocRaw(size, align)
-}
-
-func (a *Arena) ensure(size int) {
-	if size <= cap(a.chunks[a.chunkIndex])-a.offset {
-		return
-	}
-
 	if a.chunkIndex+1 < len(a.chunks) {
 		nextChunk := a.chunks[a.chunkIndex+1]
-		if size <= cap(nextChunk) {
+		nextStart := unsafe.Pointer(&nextChunk[0])
+		pad := alignPadding(nextStart, 0, align)
+		if pad+size <= cap(nextChunk) {
 			a.chunkIndex++
-			a.offset = 0
-			a.curStart = unsafe.Pointer(&nextChunk[0])
+			a.curStart = nextStart
 			a.curEnd = cap(nextChunk)
-			return
+			a.offset = pad + size
+			return unsafe.Add(nextStart, pad)
 		}
 	}
 
@@ -264,15 +266,32 @@ func (a *Arena) ensure(size int) {
 	if err != nil {
 		panic(err)
 	}
+	newStart := unsafe.Pointer(&newChunk[0])
+	pad := alignPadding(newStart, 0, align)
+	// If a tiny allocator returned a chunk whose base address is not aligned
+	// to `align`, retry with extra room so pad+size always fits.
+	// Если аллокатор вернул маленький чанк с невыровненной базой,
+	// перевыделяем с запасом (align-1), чтобы pad+size гарантированно поместился.
+	if pad+size > cap(newChunk) {
+		a.freeChunk(newChunk)
+		newChunk, err = a.newChunk(size + align - 1)
+		if err != nil {
+			panic(err)
+		}
+		newStart = unsafe.Pointer(&newChunk[0])
+		pad = alignPadding(newStart, 0, align)
+	}
+
 	a.chunks = append(a.chunks, newChunk)
 	// Point chunkIndex to the newly appended chunk (not chunkIndex++), because
 	// existing chunks between chunkIndex and the end may have been skipped.
 	// Указываем chunkIndex на только что добавленный чанк (а не chunkIndex++),
 	// так как промежуточные чанки после Reset могли быть пропущены.
 	a.chunkIndex = len(a.chunks) - 1
-	a.offset = 0
-	a.curStart = unsafe.Pointer(&newChunk[0])
+	a.curStart = newStart
 	a.curEnd = cap(newChunk)
+	a.offset = pad + size
+	return unsafe.Add(newStart, pad)
 }
 
 // New allocates object of type T inside arena. / New выделяет объект типа T внутри арены.

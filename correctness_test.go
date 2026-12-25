@@ -549,3 +549,34 @@ func TestEnsureDoesNotOverwriteNewChunkAfterReset(t *testing.T) {
 		}
 	}
 }
+
+// TestGrowAndAllocExactChunkFitAndTinyBaseAlignment checks two cases:
+// 1. Exact chunk-sized aligned allocation after an occupied chunk reuses/allocates
+//    a chunk of exact chunkSize without adding +align overhead.
+// 2. Tiny initial chunks (whose base address may be < 8-byte aligned) still
+//    produce properly aligned uint64 pointers.
+// TestGrowAndAllocExactChunkFitAndTinyBaseAlignment проверяет:
+// 1. Аллокация ровно на размер чанка не раздувает новый чанк на лишний align.
+// 2. Маленькие чанки с невыровненной базой всё равно дают выровненные указатели.
+func TestGrowAndAllocExactChunkFitAndTinyBaseAlignment(t *testing.T) {
+	a := NewArena(64, 0)
+	_ = New[byte](a) // occupy 1 byte in chunk 0
+	sl := MakeSlice[int64](a, 8, 8)
+	if len(sl) != 8 {
+		t.Fatalf("unexpected len: %d", len(sl))
+	}
+	if cap(a.chunks[1]) != 64 {
+		t.Fatalf("expected exact chunkSize=64 without +align bloat, got %d", cap(a.chunks[1]))
+	}
+	if uintptr(unsafe.Pointer(&sl[0]))%unsafe.Alignof(int64(0)) != 0 {
+		t.Fatalf("slice base pointer is not 8-byte aligned: %p", &sl[0])
+	}
+
+	tiny := NewArena(4, 0)
+	for i := 0; i < 8; i++ {
+		p := New[uint64](tiny)
+		if uintptr(unsafe.Pointer(p))%unsafe.Alignof(*p) != 0 {
+			t.Fatalf("iter %d: uint64 pointer %p is not 8-byte aligned", i, p)
+		}
+	}
+}

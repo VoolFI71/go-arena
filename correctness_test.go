@@ -599,3 +599,69 @@ func TestOverflowGuards(t *testing.T) {
 		_ = MakeSlice[uint64](a, 0, math.MaxInt/2)
 	})
 }
+
+// TestArenaPoolGuardsAndCapacityTracking verifies TryGet, Put mismatch/closed
+// protections, off-heap idle cap eviction, and TotalCapacityBytes tracking.
+// TestArenaPoolGuardsAndCapacityTracking проверяет TryGet, защиту Put от
+// несовпадения режима/закрытой арены, лимит off-heap пула и точность TotalCapacityBytes.
+func TestArenaPoolGuardsAndCapacityTracking(t *testing.T) {
+	p := NewArenaPoolOffHeap(128, 256)
+	p.SetMaxIdleArenas(1)
+
+	a1, err := p.TryGet()
+	if err != nil {
+		t.Fatalf("TryGet a1: %v", err)
+	}
+	a2, err := p.TryGet()
+	if err != nil {
+		t.Fatalf("TryGet a2: %v", err)
+	}
+	if got := p.MetricsSnapshot().TotalCapacityBytes; got != 256 {
+		t.Fatalf("expected TotalCapacityBytes=256 for two arenas, got %d", got)
+	}
+
+	// Grow a1 past maxRetain so Reset trims it, and return both to pool.
+	_ = a1.AllocBytes(512)
+	p.Put(a1)
+	p.Put(a2) // exceeds maxOffHeapIdle=1, so a2 must be closed and subtracted
+
+	snap := p.MetricsSnapshot()
+	if snap.ActiveArenas != 0 {
+		t.Fatalf("expected ActiveArenas=0, got %d", snap.ActiveArenas)
+	}
+	if snap.TotalCapacityBytes == 0 || snap.TotalCapacityBytes > 256 {
+		t.Fatalf("unexpected TotalCapacityBytes after trim and eviction: %d", snap.TotalCapacityBytes)
+	}
+
+	// Putting an already closed arena must not revive it or leave ActiveArenas != 0.
+	a3, err := p.TryGet()
+	if err != nil {
+		t.Fatalf("TryGet a3: %v", err)
+	}
+	if err := a3.Close(); err != nil {
+		t.Fatalf("a3.Close: %v", err)
+	}
+	mustPanic(t, "Reset on closed arena", func() {
+		a3.Reset()
+	})
+	p.Put(a3)
+	if got := p.MetricsSnapshot().ActiveArenas; got != 0 {
+		t.Fatalf("expected ActiveArenas=0 after Put(closed), got %d", got)
+	}
+
+	// Mismatched on-heap vs off-heap Put must panic.
+	onHeap := NewArena(128, 0)
+	mustPanic(t, "on-heap into off-heap pool", func() {
+		p.Put(onHeap)
+	})
+
+	if err := p.Close(); err != nil {
+		t.Fatalf("p.Close: %v", err)
+	}
+	if got := p.MetricsSnapshot().TotalCapacityBytes; got != 0 {
+		t.Fatalf("expected TotalCapacityBytes=0 after pool Close, got %d", got)
+	}
+	if _, err := p.TryGet(); err == nil {
+		t.Fatal("expected error from TryGet after pool Close")
+	}
+}

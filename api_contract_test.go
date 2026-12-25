@@ -24,7 +24,9 @@ func TestPublicAPIContracts(t *testing.T) {
 
 	// Pool methods.
 	var _ func(*ArenaPool) *Arena = (*ArenaPool).Get
+	var _ func(*ArenaPool) (*Arena, error) = (*ArenaPool).TryGet
 	var _ func(*ArenaPool, *Arena) = (*ArenaPool).Put
+	var _ func(*ArenaPool, int) = (*ArenaPool).SetMaxIdleArenas
 	var _ func(*ArenaPool) error = (*ArenaPool).Close
 	var _ func(*ArenaPool) PoolMetricsSnapshot = (*ArenaPool).MetricsSnapshot
 

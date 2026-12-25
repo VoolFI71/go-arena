@@ -22,7 +22,9 @@ type Arena struct {
 	chunkSize int      // Base chunk size. / Базовый размер чанка.
 	maxRetain int      // Retained memory after Reset. / Сколько памяти оставляем после Reset.
 	chunks    [][]byte // Chunk storage. / Набор чанков памяти.
+	poolCap   int      // Last capacity reported to ArenaPool metrics. / Последний учтённый пулом объём памяти.
 	offHeap   bool     // If true, chunks are allocated via OS syscalls (invisible to GC).
+	closed    bool     // True after Close() on off-heap arenas. / Флаг закрытия off-heap арены.
 
 	_ [64]byte // false-sharing guard / защита от false sharing
 }
@@ -78,9 +80,18 @@ func newArena(size int, maxRetained int, offHeap bool) (*Arena, error) {
 		return nil, err
 	}
 	a.chunks = append(a.chunks, firstChunk)
+	a.poolCap = cap(firstChunk)
 	a.curStart = unsafe.Pointer(&firstChunk[0])
 	a.curEnd = cap(firstChunk)
 	return a, nil
+}
+
+func (a *Arena) capacityBytes() int {
+	total := 0
+	for _, c := range a.chunks {
+		total += cap(c)
+	}
+	return total
 }
 
 // newChunk allocates a raw chunk either on the Go heap or off-heap.
@@ -104,9 +115,10 @@ func (a *Arena) freeChunk(b []byte) {
 //
 // Close освобождает всю память ОС, удерживаемую off-heap ареной.
 func (a *Arena) Close() error {
-	if !a.offHeap {
+	if !a.offHeap || a.closed {
 		return nil
 	}
+	a.closed = true
 	var firstErr error
 	for _, chunk := range a.chunks {
 		if err := sysFree(chunk); err != nil && firstErr == nil {
@@ -123,6 +135,9 @@ func (a *Arena) Close() error {
 
 // Reset resets cursors and trims memory by limit. / Reset сбрасывает курсоры и подрезает память по лимиту.
 func (a *Arena) Reset() {
+	if a.closed {
+		panic("arena: Reset called on closed arena")
+	}
 	a.chunkIndex = 0
 	a.offset = 0
 

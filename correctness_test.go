@@ -401,5 +401,151 @@ func TestAllocBytesAcrossChunkBoundary(t *testing.T) {
 			t.Fatalf("b[%d] = %q after chunk growth, want 'z'", i, v)
 		}
 	}
+
 }
 
+// ---------------------------------------------------------------------------
+// Off-heap tests
+// ---------------------------------------------------------------------------
+
+// TestOffHeapArenaBasic verifies that NewArenaOffHeap allocates correctly
+// and Close frees OS memory without error.
+func TestOffHeapArenaBasic(t *testing.T) {
+	a, err := NewArenaOffHeap(4096, 0)
+	if err != nil {
+		t.Fatalf("NewArenaOffHeap: %v", err)
+	}
+	defer func() {
+		if err := a.Close(); err != nil {
+			t.Errorf("Close: %v", err)
+		}
+	}()
+
+	u := New[User](a)
+	u.ID = 42
+	u.Name = a.AllocString("off-heap-name")
+
+	if u.ID != 42 {
+		t.Fatalf("expected ID=42, got %d", u.ID)
+	}
+	if u.Name != "off-heap-name" {
+		t.Fatalf("expected Name=%q, got %q", "off-heap-name", u.Name)
+	}
+}
+
+// TestOffHeapArenaReset checks that Reset works correctly for off-heap arenas.
+func TestOffHeapArenaReset(t *testing.T) {
+	a, err := NewArenaOffHeap(64, 256)
+	if err != nil {
+		t.Fatalf("NewArenaOffHeap: %v", err)
+	}
+	defer a.Close()
+
+	for i := 0; i < 10; i++ {
+		_ = New[User](a)
+	}
+	if a.UsedBytes() == 0 {
+		t.Fatal("expected non-zero UsedBytes before Reset")
+	}
+	a.Reset()
+	if a.UsedBytes() != 0 {
+		t.Fatalf("expected 0 UsedBytes after Reset, got %d", a.UsedBytes())
+	}
+}
+
+// TestOffHeapArenaMultiChunk verifies that off-heap arenas grow across chunk
+// boundaries and all data remains readable.
+func TestOffHeapArenaMultiChunk(t *testing.T) {
+	a, err := NewArenaOffHeap(64, 0)
+	if err != nil {
+		t.Fatalf("NewArenaOffHeap: %v", err)
+	}
+	defer a.Close()
+
+	const n = 20
+	ptrs := make([]*int, n)
+	for i := 0; i < n; i++ {
+		p := New[int](a)
+		*p = i
+		ptrs[i] = p
+	}
+	for i, p := range ptrs {
+		if *p != i {
+			t.Fatalf("ptrs[%d] = %d, want %d", i, *p, i)
+		}
+	}
+}
+
+// TestOffHeapPoolGetPut verifies that the off-heap pool returns working arenas
+// and Close releases all OS memory without error.
+func TestOffHeapPoolGetPut(t *testing.T) {
+	p := NewArenaPoolOffHeap(4096, 0)
+
+	for i := 0; i < 5; i++ {
+		mem := p.Get()
+		u := New[User](mem)
+		u.ID = i
+		u.Name = mem.AllocString("pool-test")
+		p.Put(mem)
+	}
+
+	snap := p.MetricsSnapshot()
+	if snap.GetCount != 5 {
+		t.Errorf("GetCount: got %d, want 5", snap.GetCount)
+	}
+	if snap.ActiveArenas != 0 {
+		t.Errorf("ActiveArenas: got %d, want 0", snap.ActiveArenas)
+	}
+	if err := p.Close(); err != nil {
+		t.Errorf("Close: %v", err)
+	}
+}
+
+// TestEnsureDoesNotOverwriteNewChunkAfterReset verifies that when Reset leaves
+// smaller chunks ahead and an oversized allocation appends a new chunk at the
+// end, chunkIndex advances to the new chunk instead of desynchronizing and
+// overwriting it on the next growth.
+// TestEnsureDoesNotOverwriteNewChunkAfterReset проверяет, что после Reset при
+// пропуске слишком маленького следующего чанка chunkIndex указывает на новый
+// добавленный чанк, а не рассинхронизируется с перезаписью памяти.
+func TestEnsureDoesNotOverwriteNewChunkAfterReset(t *testing.T) {
+	a := NewArena(64, 1024)
+
+	// Grow to at least 2 chunks of 64 bytes: [C0(64), C1(64)].
+	// Выращиваем арену минимум до 2 чанков по 64 байта.
+	_ = a.AllocBytes(48)
+	_ = a.AllocBytes(48)
+	if len(a.chunks) < 2 {
+		t.Fatalf("expected at least 2 chunks before Reset, got %d", len(a.chunks))
+	}
+
+	a.Reset()
+
+	// Oversized allocation skips C1(64) and appends C2(128+) at the end.
+	// Крупная аллокация пропускает C1(64) и добавляет новый чанк в конец.
+	big := a.AllocBytes(128)
+	for i := range big {
+		big[i] = 0xAA
+	}
+	if a.chunkIndex != len(a.chunks)-1 {
+		t.Fatalf("chunkIndex desync: got %d, want %d", a.chunkIndex, len(a.chunks)-1)
+	}
+
+	// Next allocation must move to a fresh chunk rather than overwriting big.
+	// Следующая аллокация должна уйти в новый чанк, не перезаписывая big.
+	next := a.AllocBytes(32)
+	for i := range next {
+		next[i] = 0xBB
+	}
+
+	for i, v := range big {
+		if v != 0xAA {
+			t.Fatalf("big[%d] was overwritten: got 0x%x, want 0xAA", i, v)
+		}
+	}
+	for i, v := range next {
+		if v != 0xBB {
+			t.Fatalf("next[%d] unexpected value: got 0x%x, want 0xBB", i, v)
+		}
+	}
+}

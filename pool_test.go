@@ -1,11 +1,8 @@
 package arena
 
 import (
-	"bytes"
 	"sync"
 	"testing"
-
-	"github.com/valyala/bytebufferpool"
 )
 
 // benchmarkWork simulates per-request work on an arena. / benchmarkWork эмулирует работу одного запроса c ареной.
@@ -110,7 +107,6 @@ func BenchmarkArenaPoolVsRaw(b *testing.B) {
 	})
 }
 
-var sinkLen int
 
 func BenchmarkAllocationCompetitors(b *testing.B) {
 	const objectsPerIter = 256
@@ -156,41 +152,6 @@ func BenchmarkAllocationCompetitors(b *testing.B) {
 	})
 }
 
-func BenchmarkBufferCompetitors(b *testing.B) {
-	payload := bytes.Repeat([]byte("x"), 4096)
-
-	b.Run("RuntimeBytesToString", func(b *testing.B) {
-		b.ReportAllocs()
-		b.ResetTimer()
-		for i := 0; i < b.N; i++ {
-			s := string(payload)
-			sinkString = s
-			sinkLen = len(s)
-		}
-	})
-
-	b.Run("bytebufferpool", func(b *testing.B) {
-		b.ReportAllocs()
-		b.ResetTimer()
-		for i := 0; i < b.N; i++ {
-			buf := bytebufferpool.Get()
-			buf.Write(payload)
-			s := string(buf.B)
-			sinkString = s
-			sinkLen = len(s)
-			bytebufferpool.Put(buf)
-		}
-	})
-
-	b.Run("GoArena", func(b *testing.B) {
-		mem := NewArena(64*1024, 0)
-		b.ReportAllocs()
-		b.ResetTimer()
-		for i := 0; i < b.N; i++ {
-			mem.Reset()
-			s := mem.AllocBytesToString(payload)
-			sinkString = s
-			sinkLen = len(s)
-		}
-	})
-}
+// BenchmarkBufferCompetitors has been moved to the bench/ submodule
+// (bench/competitors_test.go) to keep this module dependency-free.
+// Run with: cd bench && go test -run=^$ -bench=BenchmarkBufferCompetitors -benchmem

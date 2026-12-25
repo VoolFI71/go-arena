@@ -1,14 +1,11 @@
 package arena
 
-import "unsafe"
+import (
+	"fmt"
+	"unsafe"
+)
 
 // Arena holds memory chunks and allocation cursor. / Arena хранит набор чанков памяти и курсор выделения.
-//
-// Field order is intentional: the three hot fields (offset, curStart, curEnd)
-// are placed first in the struct body so they occupy the very start of the
-// first active cache line (right after the leading false-sharing guard).
-// Cold fields (chunks, chunkSize, maxRetain) follow and may spill to CL2,
-// but they are only touched during chunk growth and Reset — not on every alloc.
 type Arena struct {
 	_ [64]byte // false-sharing guard / защита от false sharing
 
@@ -24,30 +21,96 @@ type Arena struct {
 	chunkSize int      // Base chunk size. / Базовый размер чанка.
 	maxRetain int      // Retained memory after Reset. / Сколько памяти оставляем после Reset.
 	chunks    [][]byte // Chunk storage. / Набор чанков памяти.
+	offHeap   bool     // If true, chunks are allocated via OS syscalls (invisible to GC).
 
 	_ [64]byte // false-sharing guard / защита от false sharing
 }
 
-// NewArena creates an arena with fixed chunk size. / NewArena создает арену фиксированного размера чанка.
+// NewArena creates an arena backed by the Go heap (default). / NewArena создает арену на куче Go.
 func NewArena(size int, maxRetained int) *Arena {
+	a, err := newArena(size, maxRetained, false)
+	if err != nil {
+		panic(err)
+	}
+	return a
+}
+
+// NewArenaOffHeap creates an arena whose chunks are allocated directly from the
+// OS (VirtualAlloc on Windows, mmap on Unix). The Go GC has zero knowledge of
+// this memory: it does not count toward heap size, does not trigger GC cycles,
+// and its contents are never scanned.
+//
+// IMPORTANT: Call Close() when the arena is no longer needed to release the OS
+// memory. Forgetting to call Close() leaks OS memory for the lifetime of the
+// process (the OS reclaims it on exit).
+//
+// NewArenaOffHeap создает арену, чьи чанки выделяются напрямую через ОС.
+// GC не видит эту память совсем. Необходимо вызывать Close() по завершении.
+func NewArenaOffHeap(size int, maxRetained int) (*Arena, error) {
+	return newArena(size, maxRetained, true)
+}
+
+func newArena(size int, maxRetained int, offHeap bool) (*Arena, error) {
 	if size <= 0 {
-		panic("Arena size must be positive")
+		return nil, fmt.Errorf("arena: size must be positive, got %d", size)
 	}
 	if maxRetained <= 0 {
 		maxRetained = size * 10
 	}
 
-	firstChunk := make([]byte, size)
-	chunks := make([][]byte, 0, 64)
-	chunks = append(chunks, firstChunk)
-
-	return &Arena{
-		chunks:    chunks,
-		chunkSize: size,
-		curStart:  unsafe.Pointer(&firstChunk[0]),
-		curEnd:    cap(firstChunk),
-		maxRetain: maxRetained,
+	a := &Arena{
+		chunkSize:  size,
+		maxRetain:  maxRetained,
+		chunks:     make([][]byte, 0, 64),
+		offHeap:    offHeap,
 	}
+
+	firstChunk, err := a.newChunk(size)
+	if err != nil {
+		return nil, err
+	}
+	a.chunks = append(a.chunks, firstChunk)
+	a.curStart = unsafe.Pointer(&firstChunk[0])
+	a.curEnd = cap(firstChunk)
+	return a, nil
+}
+
+// newChunk allocates a raw chunk either on the Go heap or off-heap.
+func (a *Arena) newChunk(size int) ([]byte, error) {
+	if a.offHeap {
+		return sysAlloc(size)
+	}
+	return make([]byte, size), nil
+}
+
+// freeChunk releases a chunk. No-op for on-heap arenas (GC handles it).
+func (a *Arena) freeChunk(b []byte) {
+	if a.offHeap {
+		_ = sysFree(b) // best-effort on reset path
+	}
+}
+
+// Close releases all OS memory held by an off-heap arena.
+// It is a no-op for regular (on-heap) arenas.
+// After Close the arena must not be used.
+//
+// Close освобождает всю память ОС, удерживаемую off-heap ареной.
+func (a *Arena) Close() error {
+	if !a.offHeap {
+		return nil
+	}
+	var firstErr error
+	for _, chunk := range a.chunks {
+		if err := sysFree(chunk); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	a.chunks = nil
+	a.curStart = nil
+	a.curEnd = 0
+	a.offset = 0
+	a.chunkIndex = 0
+	return firstErr
 }
 
 // Reset resets cursors and trims memory by limit. / Reset сбрасывает курсоры и подрезает память по лимиту.
@@ -56,7 +119,10 @@ func (a *Arena) Reset() {
 	a.offset = 0
 
 	if len(a.chunks) == 0 {
-		firstChunk := make([]byte, a.chunkSize)
+		firstChunk, err := a.newChunk(a.chunkSize)
+		if err != nil {
+			panic(err)
+		}
 		a.chunks = [][]byte{firstChunk}
 		a.curStart = unsafe.Pointer(&firstChunk[0])
 		a.curEnd = cap(firstChunk)
@@ -64,7 +130,14 @@ func (a *Arena) Reset() {
 	}
 
 	if cap(a.chunks[0]) > a.maxRetain {
-		firstChunk := make([]byte, a.chunkSize)
+		// Free all existing chunks before replacing.
+		for _, chunk := range a.chunks {
+			a.freeChunk(chunk)
+		}
+		firstChunk, err := a.newChunk(a.chunkSize)
+		if err != nil {
+			panic(err)
+		}
 		a.chunks = [][]byte{firstChunk}
 		a.curStart = unsafe.Pointer(&firstChunk[0])
 		a.curEnd = cap(firstChunk)
@@ -85,6 +158,10 @@ func (a *Arena) Reset() {
 	}
 
 	if keepIndex < len(a.chunks) {
+		// Free trimmed chunks for off-heap arenas.
+		for _, chunk := range a.chunks[keepIndex:] {
+			a.freeChunk(chunk)
+		}
 		a.chunks = a.chunks[:keepIndex]
 	}
 }
@@ -183,9 +260,16 @@ func (a *Arena) ensure(size int) {
 	if size > newSize {
 		newSize = size
 	}
-	newChunk := make([]byte, newSize)
+	newChunk, err := a.newChunk(newSize)
+	if err != nil {
+		panic(err)
+	}
 	a.chunks = append(a.chunks, newChunk)
-	a.chunkIndex++
+	// Point chunkIndex to the newly appended chunk (not chunkIndex++), because
+	// existing chunks between chunkIndex and the end may have been skipped.
+	// Указываем chunkIndex на только что добавленный чанк (а не chunkIndex++),
+	// так как промежуточные чанки после Reset могли быть пропущены.
+	a.chunkIndex = len(a.chunks) - 1
 	a.offset = 0
 	a.curStart = unsafe.Pointer(&newChunk[0])
 	a.curEnd = cap(newChunk)

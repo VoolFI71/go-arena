@@ -45,7 +45,7 @@ func NewArenaPool(chunkSize int, maxRetained int) *ArenaPool {
 		panic("ArenaPool chunk size must be positive")
 	}
 	if maxRetained <= 0 {
-		maxRetained = chunkSize * 10
+		maxRetained = defaultMaxRetained(chunkSize)
 	}
 
 	p := &ArenaPool{
@@ -72,7 +72,7 @@ func NewArenaPoolOffHeap(chunkSize int, maxRetained int) *ArenaPool {
 		panic("ArenaPool chunk size must be positive")
 	}
 	if maxRetained <= 0 {
-		maxRetained = chunkSize * 10
+		maxRetained = defaultMaxRetained(chunkSize)
 	}
 	return &ArenaPool{
 		chunkSize:   chunkSize,

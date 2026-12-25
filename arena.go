@@ -2,6 +2,7 @@ package arena
 
 import (
 	"fmt"
+	"math"
 	"unsafe"
 )
 
@@ -50,12 +51,19 @@ func NewArenaOffHeap(size int, maxRetained int) (*Arena, error) {
 	return newArena(size, maxRetained, true)
 }
 
+func defaultMaxRetained(size int) int {
+	if size > math.MaxInt/10 {
+		return math.MaxInt
+	}
+	return size * 10
+}
+
 func newArena(size int, maxRetained int, offHeap bool) (*Arena, error) {
 	if size <= 0 {
 		return nil, fmt.Errorf("arena: size must be positive, got %d", size)
 	}
 	if maxRetained <= 0 {
-		maxRetained = size * 10
+		maxRetained = defaultMaxRetained(size)
 	}
 
 	a := &Arena{
@@ -233,14 +241,13 @@ func (a *Arena) allocRaw(size int, align int) unsafe.Pointer {
 	// Вычисляем выравнивание по реальному адресу (curStart + offset), чтобы
 	// даже маленькие чанки с невыровненной базой давали корректный указатель.
 	padding := alignPadding(a.curStart, a.offset, align)
-	newOffset := a.offset + padding + size
-	if newOffset <= a.curEnd {
-		ptr := unsafe.Add(a.curStart, a.offset+padding)
-		a.offset = newOffset
-		return ptr
+	rem := a.curEnd - a.offset
+	if padding > rem || size > rem-padding {
+		return a.growAndAlloc(size, align)
 	}
-
-	return a.growAndAlloc(size, align)
+	ptr := unsafe.Add(a.curStart, a.offset+padding)
+	a.offset += padding + size
+	return ptr
 }
 
 //go:noinline
@@ -249,7 +256,7 @@ func (a *Arena) growAndAlloc(size int, align int) unsafe.Pointer {
 		nextChunk := a.chunks[a.chunkIndex+1]
 		nextStart := unsafe.Pointer(&nextChunk[0])
 		pad := alignPadding(nextStart, 0, align)
-		if pad+size <= cap(nextChunk) {
+		if pad <= cap(nextChunk) && size <= cap(nextChunk)-pad {
 			a.chunkIndex++
 			a.curStart = nextStart
 			a.curEnd = cap(nextChunk)
@@ -272,8 +279,11 @@ func (a *Arena) growAndAlloc(size int, align int) unsafe.Pointer {
 	// to `align`, retry with extra room so pad+size always fits.
 	// Если аллокатор вернул маленький чанк с невыровненной базой,
 	// перевыделяем с запасом (align-1), чтобы pad+size гарантированно поместился.
-	if pad+size > cap(newChunk) {
+	if pad > cap(newChunk) || size > cap(newChunk)-pad {
 		a.freeChunk(newChunk)
+		if size > math.MaxInt-(align-1) {
+			panic("arena: allocation size overflow")
+		}
 		newChunk, err = a.newChunk(size + align - 1)
 		if err != nil {
 			panic(err)

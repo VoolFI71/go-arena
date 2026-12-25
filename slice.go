@@ -1,6 +1,9 @@
 package arena
 
-import "unsafe"
+import (
+	"math"
+	"unsafe"
+)
 
 // MakeSlice creates a slice in the arena with given length and capacity. / MakeSlice создает слайс в арене с заданной длиной и емкостью.
 func MakeSlice[T any](a *Arena, length int, capacity int) []T {
@@ -34,14 +37,20 @@ func Append[T any](a *Arena, slice []T, items ...T) []T {
 	if len(items) == 0 {
 		return slice
 	}
-	if len(slice)+len(items) <= cap(slice) {
+	if len(items) > math.MaxInt-len(slice) {
+		panic("arena: slice capacity overflow")
+	}
+	needed := len(slice) + len(items)
+	if needed <= cap(slice) {
 		return append(slice, items...)
 	}
 
-	newCap := cap(slice) * 2
-	needed := len(slice) + len(items)
-	if newCap < needed {
-		newCap = needed
+	newCap := needed
+	if cap(slice) <= math.MaxInt/2 {
+		doubled := cap(slice) * 2
+		if doubled > newCap {
+			newCap = doubled
+		}
 	}
 
 	newSlice := MakeSlice[T](a, len(slice), newCap)

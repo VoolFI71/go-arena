@@ -1,6 +1,7 @@
 package arena
 
 import (
+	"math"
 	"strings"
 	"sync"
 	"testing"
@@ -579,4 +580,18 @@ func TestGrowAndAllocExactChunkFitAndTinyBaseAlignment(t *testing.T) {
 			t.Fatalf("iter %d: uint64 pointer %p is not 8-byte aligned", i, p)
 		}
 	}
+}
+
+// TestOverflowGuards verifies that huge size / capacity inputs fail cleanly
+// instead of wrapping around signed int bounds.
+// TestOverflowGuards проверяет защиту от переполнения int при больших размерах.
+func TestOverflowGuards(t *testing.T) {
+	if got := defaultMaxRetained(math.MaxInt / 2); got != math.MaxInt {
+		t.Fatalf("expected clamped maxRetain=MaxInt, got %d", got)
+	}
+
+	a := NewArena(64, 0)
+	mustPanic(t, "MakeSlice overflow", func() {
+		_ = MakeSlice[uint64](a, 0, math.MaxInt/2)
+	})
 }

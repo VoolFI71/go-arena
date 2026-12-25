@@ -1,34 +1,38 @@
-# Go Arena: High-Performance Zero-GC Allocator
+# Go Arena: High-Performance Bump-Pointer & Off-Heap Allocator
 
 <p align="center">
   <b>English</b> | <a href="README.ru.md">Русский 🇷🇺</a>
 </p>
 
-![Go Version](https://img.shields.io/badge/Go-1.18+-00ADD8?logo=go&logoColor=white)
+[![CI](https://github.com/VoolFI71/go-arena/actions/workflows/ci.yml/badge.svg)](https://github.com/VoolFI71/go-arena/actions/workflows/ci.yml)
+[![Go Reference](https://pkg.go.dev/badge/github.com/VoolFI71/go-arena.svg)](https://pkg.go.dev/github.com/VoolFI71/go-arena)
+![Go Version](https://img.shields.io/badge/Go-1.21+-00ADD8?logo=go&logoColor=white)
 [![Go Report Card](https://goreportcard.com/badge/github.com/VoolFI71/go-arena)](https://goreportcard.com/report/github.com/VoolFI71/go-arena)
 
-Go Arena is a memory allocator for Go designed for systems with extreme latency requirements (C10M, HFT, GameDev).
+**Go Arena** is a zero-dependency bump-pointer memory allocator for Go designed for latency-sensitive services (high-throughput HTTP/RPC servers, parsers, game loops, telemetry pipelines).
 
-The idea is simple: instead of millions of tiny heap allocations and GC pauses, we use a bump-pointer arena that resets in O(1). The garbage collector stops seeing the "small trash," and latency becomes flat.
+Go's `GOEXPERIMENT=arenas` remains experimental and unavailable in standard builds. `go-arena` gives you an explicit O(1) `Reset()` lifecycle today in two modes:
+
+- **On-Heap (`NewArena`, `NewArenaPool`)** — chunks are `noscan` `[]byte` slabs on the Go heap. The GC does not scan objects allocated inside the arena, replacing millions of small heap objects with a few reusable slabs.
+- **Off-Heap (`NewArenaOffHeap`, `NewArenaPoolOffHeap`)** — chunks are allocated directly from the OS (`mmap` on Linux/macOS/BSD, `VirtualAlloc` on Windows). Data memory is completely invisible to the Go GC and `GOMEMLIMIT` (**true zero-GC** for payload memory; requires `Close()`).
+
+---
 
 ## Benchmarks
 
-Comparisons performed on Intel Core i5-12450H (Windows/amd64). Lower is better.
+Measured on **12th Gen Intel Core i5-12450H (Windows/amd64)**. Lower is better.
 
-### 1. Stress Test (Real World Scenario)
-Simulation of a loaded HTTP server (log parsing, DTO creation).
-* Load: 1,000,000 requests.
-* Concurrency: 100 workers.
-* Heap Pressure: 5 million live objects in the background.
+### 1. Stress Test (Simulated HTTP Server)
+Log parsing + DTO allocation across 1,000,000 requests (100 workers, 5M live background heap objects):
 
 | Metric | Standard Heap | Go Arena | Result |
 |---|---|---|---|
-| Throughput | 53,251 RPS | 104,454 RPS | 2x faster |
-| Max Latency | 378 ms | 72 ms | 5x more stable |
-| p99 Latency | 5.6 ms | 2.5 ms | Lower tail latency |
-| GC Pause | Stop-The-World | Zero | No GC pressure |
+| Throughput | 53,251 RPS | 104,454 RPS | ~2x faster |
+| Max Latency | 378 ms | 72 ms | ~5.2x lower |
+| p99 Latency | 5.6 ms | 2.5 ms | ~2.2x lower |
+| GC Scan Pressure | High | Minimal (`noscan` / off-heap) | Stable tail latency |
 
-### 2. Performance Benchmarks (1,000,000 ops)
+### 2. Microbenchmarks (1,000,000 ops)
 
 | Operation (1M ops) | Standard Go (Runtime) | Go Arena | Speedup | Allocs/Op (Arena) |
 |---|---|---|---|---|
@@ -36,10 +40,10 @@ Simulation of a loaded HTTP server (log parsing, DTO creation).
 | String Copy | 17.1 ns/op | 6.5 ns/op | ~2.6x | 0 |
 | Make Slice (1M len) | 4,467,774 ns/op | 7.4 ns/op | ~600,000x* | 0 |
 
-> Note: MakeSlice in Arena is O(1) (pointer bump), while Runtime make is O(N) due to memory zeroing. This provides massive performance gains for large temporary buffers.
+> *Note: `MakeSlice` in Go Arena is O(1) (pointer bump without zeroing), while runtime `make` zeroes O(N) bytes.
 
 <details>
-<summary>Full raw benchmark output</summary>
+<summary>Full raw output (1M ops)</summary>
 
 ```
 BenchmarkNewObject/Runtime/1000000-12         34          35328644 ns/op        64000062 B/op    1000000 allocs/op
@@ -51,15 +55,32 @@ BenchmarkMakeSlice/Arena/1000000-12      157475995                7.408 ns/op   
 ```
 </details>
 
-### 3. Competitor Benchmarks (pooling alternatives)
-Also includes comparisons with:
-- `sync.Pool` for object reuse.
-- `github.com/valyala/bytebufferpool` for byte buffer reuse.
+### 3. Competitor Benchmarks (`sync.Pool` & `bytebufferpool`)
 
-Run smoke benchmarks:
+**256 `User` structs per request (`BenchmarkAllocationCompetitors`):**
+
+| Strategy | Time/Op | Bytes/Op | Allocs/Op |
+|---|---|---|---|
+| `RuntimeHeap` (`new(User)`) | 9,871 ns/op | 16,384 B/op | 256 |
+| `sync.Pool` (per-object pool) | 3,489 ns/op | 0 B/op | 0 |
+| `GoArenaPool` | **1,921 ns/op** | **0 B/op** | **0** |
+
+**4 KB `[]byte` to `string` conversion (`BenchmarkBufferCompetitors` in `bench/`):**
+
+| Strategy | Time/Op | Bytes/Op | Allocs/Op |
+|---|---|---|---|
+| `string(payload)` | 1,914 ns/op | 4,096 B/op | 1 |
+| `valyala/bytebufferpool` + `string()` | 1,926 ns/op | 4,098 B/op | 1 |
+| `GoArena` (`AllocBytesToString`) | **40.95 ns/op** | **0 B/op** | **0** |
+
+Run locally:
 
 ```bash
-go test -run ^$ -bench 'Benchmark(AllocationCompetitors|BufferCompetitors|ArenaPoolThroughput|ArenaPoolVsRaw)' -benchtime=200ms
+# Main module benchmarks (sync.Pool, throughput, raw vs pool)
+go test -run=^$ -bench="Benchmark(AllocationCompetitors|ArenaPoolThroughput|ArenaPoolVsRaw)" -benchtime=200ms -benchmem .
+
+# External competitor benchmarks (bytebufferpool) in bench/ submodule
+cd bench && go test -run=^$ -bench=BenchmarkBufferCompetitors -benchtime=200ms -benchmem .
 ```
 
 ---
@@ -70,149 +91,153 @@ go test -run ^$ -bench 'Benchmark(AllocationCompetitors|BufferCompetitors|ArenaP
 go get github.com/VoolFI71/go-arena
 ```
 
+---
+
 ## Examples
-### 1. HTTP / TCP server (Arena Pool pattern)
-This is the primary scenario. Use ArenaPool to reuse memory between requests.
+
+### 1. HTTP / RPC Server (On-Heap `ArenaPool`)
+Ideal for request-scoped allocations where you want minimal GC pressure without manual `Close()`.
 
 ```go
 package main
 
-import (
-    "fmt"
-    "github.com/VoolFI71/go-arena"
-)
+import "github.com/VoolFI71/go-arena"
 
-// Global pool. 64KB is enough for most HTTP requests.
+type UserData struct {
+	ID   int
+	Name string
+}
+
+// 64 KB initial chunk, default maxRetained = 10 * chunkSize.
 var pool = arena.NewArenaPool(64*1024, 0)
 
-func HandleLog(ctx *fasthttp.RequestCtx) {
-    // 1. Get an arena from the pool
-    mem := pool.Get()
-    defer pool.Put(mem)
+func HandleRequest(body []byte) {
+	mem := pool.Get()
+	defer pool.Put(mem) // O(1) Reset + return to pool
 
-    // 2. Allocate a struct inside the arena
-    u := arena.New[UserData](mem)
-
-    // 3. Strings without heap allocations
-    u.Name = mem.AllocBytesToString(ctx.PostBody())
-
-    ctx.SetStatusCode(200)
+	u := arena.New[UserData](mem)
+	u.ID = 1
+	u.Name = mem.AllocBytesToString(body)
+	// ... process u within request scope ...
 }
 ```
 
-### 2. Slices (MakeSlice + Append)
-Shows the correct `append` replacement that requires the arena argument.
+### 2. True Zero-GC with Off-Heap Pool (`NewArenaPoolOffHeap`)
+Allocates chunks directly from the OS (`mmap` / `VirtualAlloc`) so the Go GC never sees or tracks the memory.
 
 ```go
-// 4. Work with dynamic data
-func DynamicWork(mem *arena.Arena) {
-    // Create an empty slice in the arena
-    items := arena.MakeSlice[int](mem, 0, 10)
+package main
 
-    // Use arena.Append instead of built-in append
-    for i := 0; i < 100; i++ {
-        items = arena.Append(mem, items, i)
-    }
-    // Even if the slice grows 10x, allocations stay inside the arena
+import "github.com/VoolFI71/go-arena"
+
+func main() {
+	pool := arena.NewArenaPoolOffHeap(64*1024, 512*1024)
+	defer pool.Close() // releases all OS memory held by idle arenas
+
+	// Optional: tune max idle arenas kept in the pool (default: max(GOMAXPROCS*4, 64))
+	pool.SetMaxIdleArenas(32)
+
+	// Use TryGet() when you want explicit OS allocation error handling
+	mem, err := pool.TryGet()
+	if err != nil {
+		panic(err)
+	}
+	defer pool.Put(mem)
+
+	buf := mem.AllocBytes(1024)
+	_ = buf
 }
 ```
 
-### 3. Reset in a loop
-Useful for long loops in a single goroutine without a pool.
+### 3. Slices (`MakeSlice` + `Append`)
+
+```go
+func DynamicWork(mem *arena.Arena) {
+	items := arena.MakeSlice[int](mem, 0, 10)
+	for i := 0; i < 100; i++ {
+		items = arena.Append(mem, items, i) // grows inside arena
+	}
+}
+```
+
+### 4. Single-Goroutine Loop (`Reset`)
 
 ```go
 func Worker() {
-    mem := arena.NewArena(1024*1024, 0) // 1MB arena
-
-    for i := 0; i < 1000; i++ {
-        processIteration(mem)
-        mem.Reset() // Clear everything from this iteration in O(1)
-    }
+	mem := arena.NewArena(1024*1024, 0) // 1 MB chunk
+	for i := 0; i < 1000; i++ {
+		processIteration(mem)
+		mem.Reset() // O(1) cursor reset
+	}
 }
 ```
+
+---
+
+## When to Use (and When NOT to Use)
+
+**Great fit:**
+- Request-scoped DTOs, ASTs, parsed payloads, temporary slices and strings that die at the end of a request/frame/batch.
+- Large temporary buffers where standard `make([]byte, n)` zeroing shows up in CPU profiles.
+- Services hitting `GOGC` / `GOMEMLIMIT` pressure from millions of short-lived objects.
+
+**Not a good fit:**
+- Long-lived data that outlives the request/batch (you would have to copy/serialize it out anyway).
+- Structures that store pointers to arbitrary Go heap objects (see *GC Blindness* below).
+- Simple single-object reuse where a plain `sync.Pool` of one struct type is already sufficient.
+
+---
 
 ## The Safety Contract
-Manual memory management requires discipline. In short:
-- Scope Limit: do not return pointers to arena objects outside their lifetime (after pool.Put or Reset).
-- Concurrency: Arena is not thread-safe. Use ArenaPool for parallel use.
-- **GC Blindness (Dangling Pointers)**: Arena memory hides its contents from the Go Garbage Collector. **Never** store pointers to heap-allocated objects inside arena-allocated structures. The GC will not see the reference and may prematurely free the heap object, causing crashes.
-- **Dirty Memory (Security)**: `Reset()` is O(1) and does NOT zero out memory. Calling `MakeSlice[byte]` returns bytes containing residual data from previous requests. Be sure to overwrite the slice completely before returning it to the user to prevent data leaks (e.g. passwords, PII from previous clients).
-- Data Independence: if you need long-lived data, make a physical copy (e.g., serialize).
 
-### Anti-patterns (do not do this)
-```go
-// ERROR: Returning a pointer to arena memory
-func BadFunction() *User {
-    mem := pool.Get()
-    defer pool.Put(mem) // Memory is cleared here!
+Manual/region memory management requires strict lifetime discipline:
 
-    u := arena.New[User](mem)
-    return u // <--- DANGER! Caller gets a dangling pointer.
-}
+1. **Scope Limit**: Never keep or return pointers, slices, or strings backed by an arena after `Reset()`, `pool.Put()`, or `Close()`.
+2. **Concurrency**: `Arena` is **not** thread-safe. Use one arena per goroutine or obtain arenas via `ArenaPool`.
+3. **GC Blindness (No Heap Pointers Inside Arena)**: Arena chunks are invisible to GC tracing. **Never** store pointers to Go heap objects (e.g. `*MyStruct` allocated via `&MyStruct{}`) inside arena-allocated structs — the GC cannot see those references and may prematurely collect the heap object. Intra-arena pointers/strings/slices (all allocated inside the same arena) are fine while the arena is alive.
+4. **Unzeroed Memory (`Reset()` does NOT clear bytes)**:
+   - `AllocBytes(n)`, `New[T]`, and `MakeSlice[T](a, len, cap)` with `len > 0` may return memory containing residual bytes from a previous cycle.
+   - Always initialize **every** struct field (especially `string`, slices, pointers, and optional fields) and overwrite `[]byte` buffers before reading or returning data to prevent bugs or cross-request data leaks.
+5. **Off-Heap Cleanup**: Always call `Close()` on off-heap arenas (`NewArenaOffHeap`) and off-heap pools (`NewArenaPoolOffHeap`) when done to release OS virtual memory.
 
-// ERROR: Using one arena from multiple goroutines
-func AsyncLogic(mem *arena.Arena) {
-    go func() {
-        // Arena is not thread-safe (except Pool).
-        // This will cause a data race.
-        _ = arena.New[int](mem)
-    }()
-}
-
-// ERROR: GC Blindness (Storing heap pointers in arena)
-type Node struct {
-    Data *string
-}
-func GCLeak(mem *arena.Arena) {
-    node := arena.New[Node](mem)
-    str := "Heap Allocated String"
-    node.Data = &str // The GC will NOT trace this reference! 'str' will be freed.
-}
-```
-
-### Correct approach
-```go
-// If you need to return data, serialize it
-func GoodFunction() []byte {
-    mem := pool.Get()
-    defer pool.Put(mem)
-
-    u := arena.New[User](mem)
-    // ... fill u ...
-
-    return json.Marshal(u) // Return a copy independent from the arena
-}
-```
+---
 
 ## API Reference
-### Allocators
-- `New[T](a *Arena) *T` — allocates an object of type T in the arena.
-- `MakeSlice[T](a *Arena, len, cap int) []T` — creates a slice.
-- `AllocString(s string) string` — copies a string/bytes into the arena.
-- `AllocBytesToString(b []byte) string` — copies []byte into the arena and returns string.
 
-### Helper functions
-- `Append(a *Arena, slice []T, items ...T) []T` — append equivalent that stays inside the arena.
+### Constructors & Typed Allocators
+- `NewArena(size, maxRetained int) *Arena` — on-heap arena (`maxRetained <= 0` defaults to `10 * size`).
+- `NewArenaOffHeap(size, maxRetained int) (*Arena, error)` — OS-backed off-heap arena (`mmap` / `VirtualAlloc`).
+- `New[T any](a *Arena) *T` — allocates aligned space for `T` inside the arena (unzeroed after `Reset`).
+- `MakeSlice[T any](a *Arena, length, capacity int) []T` — allocates a typed slice in the arena.
+- `Append[T any](a *Arena, slice []T, items ...T) []T` — grows slices inside the arena when capacity is exceeded.
 
-### Memory management
-- `NewArenaPool(chunkSize, maxRetained int) *ArenaPool` — thread-safe pool (recommended).
-- `Reset()` — instant arena cleanup (cursor -> 0).
+### `*Arena` Methods
+- `AllocString(s string) string` — copies string bytes into the arena.
+- `AllocBytesToString(b []byte) string` — copies `[]byte` into the arena and returns a `string`.
+- `AllocBytes(n int) []byte` — reserves `n` raw bytes in the arena.
+- `Reset()` — resets the allocation cursor in O(1) and trims chunks exceeding `maxRetained`.
+- `Close() error` — releases OS memory for off-heap arenas (no-op for on-heap arenas).
+- `UsedBytes() int` — returns bytes consumed in the current cycle.
 
-## API Stability and SemVer
-- Current stability level: **v0** (pre-1.0). Breaking changes are still possible.
-- SemVer policy:
-  - Patch: bug fixes and non-breaking internals.
-  - Minor: new API additions without breaking existing signatures.
-  - Major (or pre-1.0 breaking release): incompatible API changes.
-- Public API signatures are compile-checked in `api_contract_test.go` to catch accidental breaking changes.
+### `*ArenaPool`
+- `NewArenaPool(chunkSize, maxRetained int) *ArenaPool` — thread-safe on-heap pool backed by `sync.Pool`.
+- `NewArenaPoolOffHeap(chunkSize, maxRetained int) *ArenaPool` — thread-safe off-heap pool with bounded idle retention.
+- `Get() *Arena` / `TryGet() (*Arena, error)` — acquires an arena from the pool.
+- `Put(a *Arena)` — resets and returns the arena to the pool (validates off-heap mode and closed state).
+- `SetMaxIdleArenas(n int)` — sets max retained idle off-heap arenas.
+- `Close() error` — frees all idle arenas in an off-heap pool.
+- `MetricsSnapshot() PoolMetricsSnapshot` — atomic snapshot of `TotalCapacityBytes`, `ActiveArenas`, `GetCount`, and `TotalUsedBytes`.
 
-## Under the hood (Architecture)
-Go Arena uses a linked list of memory chunks ([][]byte).
-- On creation, you get a single chunk (e.g., 64KB).
-- New[T] advances the allocation cursor inside the current chunk.
-- When the chunk is full, a new chunk is allocated and used.
-- Reset does not free chunks, it just resets indices for instant reuse.
-> Tip: choose chunkSize in ArenaPool so it covers ~90% of typical requests. This minimizes new chunk allocations.
+---
 
-## License
-MIT
+## Architecture
+
+- `Arena` manages a slice of memory chunks (`[][]byte`) and caches the active chunk's base pointer, end capacity, and bump offset in its hot fields.
+- On-heap chunks use `make([]byte, size)` (`noscan` memory); off-heap chunks call OS virtual memory primitives ([`mem_unix.go`](mem_unix.go) / [`mem_windows.go`](mem_windows.go)).
+- `Reset()` rewinds the cursor in O(1) and retains chunks up to `maxRetain` for instant reuse.
+- Public API signatures are compile-checked in [`api_contract_test.go`](api_contract_test.go).
+
+## API Stability & License
+
+- Current stability level: **v0** (pre-1.0, SemVer).
+- License: **MIT** ([LICENSE](LICENSE)).

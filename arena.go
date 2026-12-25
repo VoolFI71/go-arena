@@ -158,11 +158,11 @@ func (a *Arena) Reset() {
 	total := 0
 	keepIndex := len(a.chunks)
 	for i, chunk := range a.chunks {
-		total += cap(chunk)
-		if total > a.maxRetain {
-			keepIndex = i + 1
+		if cap(chunk) > a.maxRetain-total {
+			keepIndex = i
 			break
 		}
+		total += cap(chunk)
 	}
 
 	if keepIndex < len(a.chunks) {

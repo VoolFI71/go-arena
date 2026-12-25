@@ -82,8 +82,12 @@ func TestResetTrimsRetainedMemory(t *testing.T) {
 	}
 
 	a.Reset()
-	if len(a.chunks) > 2 {
-		t.Fatalf("expected trimmed chunks by maxRetain, got %d", len(a.chunks))
+	retained := 0
+	for _, c := range a.chunks {
+		retained += cap(c)
+	}
+	if retained > a.maxRetain {
+		t.Fatalf("retained bytes %d exceed maxRetain %d (chunks=%d)", retained, a.maxRetain, len(a.chunks))
 	}
 }
 
